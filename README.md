@@ -1,284 +1,308 @@
-# MikroTik ISP MPLS VPN Infrastructure
- 
-![RouterOS](https://img.shields.io/badge/RouterOS-v7-blue)
-![GNS3](https://img.shields.io/badge/Lab-GNS3-orange)
-![MPLS](https://img.shields.io/badge/MPLS-L3VPN-green)
-![Status](https://img.shields.io/badge/Status-In%20progress-yellow)
- 
-An ISP-style backbone built on **MikroTik CHR (RouterOS v7)** in **GNS3**. It delivers isolated Layer 3 VPN services to enterprise customers over a shared MPLS core, using OSPF, LDP, MP-BGP VPNv4, VRFs and eBGP.
- 
-> **Lab project.** This is a staged lab, not a production configuration. Every step is verified with command output and documented.
- 
-**Current status (updated 2026-11-26):** the OSPF underlay, the MPLS/LDP transport and two L3VPN customer VRFs (`CUST-A` and `CUST-B` between PE1 and PE2, carried over MP-BGP VPNv4) are working and verified end to end, including isolation between the two customers. PE4 has joined the underlay (OSPF and LDP). Next steps are bringing PE3 into the underlay, completing the iBGP VPNv4 full mesh, adding VRFs on PE3 and PE4, and PE–CE eBGP.
- 
+<div align="center">
+
+# Service Provider MPLS L3VPN Lab
+
+### Building an operator-grade MPLS VPN backbone with MikroTik RouterOS v7 in GNS3
+
+![MPLS](https://img.shields.io/badge/MPLS-L3VPN-0A66C2?style=for-the-badge)
+![BGP](https://img.shields.io/badge/MP--BGP-VPNv4-2E7D32?style=for-the-badge)
+![OSPF](https://img.shields.io/badge/OSPF-Underlay-F57C00?style=for-the-badge)
+![MikroTik](https://img.shields.io/badge/MikroTik-RouterOS%20v7-293239?style=for-the-badge)
+![GNS3](https://img.shields.io/badge/GNS3-Lab-6A1B9A?style=for-the-badge)
+
+**8 routers · 2 isolated customers · 8 customer sites · 6 iBGP VPNv4 sessions · 100% end-to-end connectivity**
+
+</div>
+
+![Lab topology](Screenshots/lab-topology.png)
+
 ---
- 
-## What this project demonstrates
- 
-| Capability | Evidence |
+
+## 🎯 Summary
+
+This project reproduces the way a telecom operator sells **private WAN services** to businesses: one shared backbone, many customers, each with its own isolated network.
+
+I designed, built, debugged and documented the full stack by hand:
+
+- an **OSPF + LDP** core that carries MPLS labels
+- **MP-BGP VPNv4** between the provider edge routers
+- **VRF-based multi-tenancy** with route distinguishers and route targets
+- **proof of isolation**: two customers share the same routers and never see each other's routes
+
+> This is a lab environment, not a production deployment. Every router configuration is exported in this repository so the whole lab can be rebuilt.
+
+## 📊 At a glance
+
+| | |
 |---|---|
-| Network design | Topology, addressing plan and design rationale |
-| Underlay routing | OSPF adjacencies, loopback reachability, failover |
-| MPLS transport | LDP neighbors, label mappings, forwarding table |
-| L3VPN | VRFs, route distinguishers, route targets, VPNv4 route exchange |
-| Customer routing | PE–CE eBGP and prefix filtering |
-| Security | IPsec IKEv2 tunnel, firewall policy, customer isolation tests |
-| Operations | Failure simulations and a troubleshooting log |
- 
-**Target outcome:** Customer A sites reach each other, Customer B sites reach each other, and A and B stay isolated by default.
- 
----
- 
-## Topology
- 
-![GNS3 topology](docs/images/topology.png)
- 
-- **4 provider core routers (P1–P4)** connected in a full mesh
-- **4 provider edge routers (PE1–PE4)**, each attached to one P router
-- **1 NAT node** attached to P1 for external access
-### Core and PE links
- 
-| Link | Subnet |
-|---|---|
-| P1 – P2 | 10.10.10.0/30 |
-| P1 – P3 | 10.10.10.4/30 |
-| P3 – P4 | 10.10.10.8/30 |
-| P1 – P4 | 10.10.10.12/30 |
-| P2 – P4 | 10.10.10.16/30 |
-| P2 – P3 | 10.10.10.20/30 |
-| PE1 – P1 | 10.10.10.24/30 |
-| PE3 – P3 | 10.10.10.28/30 |
-| PE2 – P2 | 10.10.10.32/30 |
-| PE4 – P4 | 10.10.10.36/30 |
- 
-### Loopbacks (router ID, LSR-ID, BGP endpoint)
- 
-| Router | Loopback |
-|---|---|
-| P1 | 10.255.0.1/32 |
-| P2 | 10.255.0.2/32 |
-| P3 | 10.255.0.6/32 |
-| P4 | 10.255.0.10/32 |
-| PE1 | 10.255.0.26/32 |
-| PE2 | 10.255.0.34/32 |
-| PE3 | 10.255.0.30/32 _(planned, not configured yet)_ |
-| PE4 | 10.255.0.38/32 |
- 
-### Planned customer design
- 
-| Customer | CE AS (planned) | Sites | RD / RT |
-|---|---|---|---|
-| Customer A | 65101 | 192.168.10.0/24, 192.168.20.0/24 | 65000:100 |
-| Customer B | 65102 | 192.168.30.0/24, 192.168.40.0/24 | 65000:200 |
- 
-ISP AS: **65000**. PE–CE links use dedicated /30 subnets from 172.16.0.0/16. The RD and RT values are the ones configured in the lab.
- 
-### Implemented so far
- 
-#### Validation VRFs (`CUST-A` and `CUST-B`)
- 
-The first VRF, `CUST-A`, validates the L3VPN control plane and data plane between PE1 and PE2 before real CE routers are added. The customer LAN is simulated with an empty bridge (`br-custA`) inside the VRF, so the connected route stays active without a physical CE. The second VRF, `CUST-B`, repeats the same pattern with its own RD, RT and LAN (`br-custB`) to prove that two customers can share the same PE routers and core without seeing each other.
- 
-| Item | PE1 | PE2 |
-|---|---|---|
-| Loopback / iBGP endpoint | 10.255.0.26/32 | 10.255.0.34/32 |
-| VRF `CUST-A`, RD / RT | 65000:100 | 65000:100 |
-| `CUST-A` LAN (`br-custA`) | 192.168.10.1/24 | 192.168.20.1/24 |
-| VRF `CUST-B`, RD / RT | 65000:200 | 65000:200 |
-| `CUST-B` LAN (`br-custB`) | 192.168.30.1/24 | 192.168.40.1/24 |
- 
-#### PE4 joins the underlay
- 
-PE4 is attached to P4 and runs OSPF area 0 and LDP, using the same conventions as the other routers. VPNv4 sessions and VRFs on PE4 come next.
- 
-| Item | PE4 | P4 |
-|---|---|---|
-| Link | `ether12`, 10.10.10.38/30 | `ether15`, 10.10.10.37/30 |
-| Loopback | 10.255.0.38/32 (`loopback`) | 10.255.0.10/32 (`lo0`) |
-| OSPF | area 0, loopback passive | template added for 10.10.10.36/30 |
-| LDP | LSR-ID 10.255.0.38, on `ether12` and `loopback` | `ether15` added to the LDP interfaces |
- 
----
- 
-## Technologies
- 
-| Technology | Where | Purpose |
-|---|---|---|
-| OSPFv2 (area 0) | Provider core | Advertise loopbacks and core links |
-| Loopback interfaces | All ISP routers | Stable router IDs and LDP/BGP endpoints |
-| MPLS + LDP | Core-facing interfaces and loopbacks | Label-switched transport |
-| MP-BGP VPNv4 (iBGP) | PE routers | Exchange customer VPN routes and VPN labels |
-| VRF | PE routers | Separate routing table per customer |
-| eBGP | PE–CE links | Exchange customer routes |
-| IPsec IKEv2 | VPN endpoints | Encrypted site-to-site tunnel |
-| VPLS, QoS, firewall | Edge and core | Layer 2 VPN, traffic policy, control-plane protection |
- 
----
- 
-## Design notes
- 
-- **OSPF** advertises the /30 links and each loopback (passive). All templates use the default broadcast network type, so every new router must use the same type to form an adjacency. LDP and BGP use loopbacks so sessions survive a single link failure.
-- **LDP** uses the loopback as LSR-ID and transport address. It runs on the core-facing interfaces and on the loopback itself, so every router advertises a label for its own /32. The loopback interface is named `lo0` on the P routers and `loopback` on the PE routers.
-- **MP-BGP VPNv4** runs between PE routers (AS 65000), sourced from loopbacks, with the VPNv4 address family enabled explicitly on the connection (`afi=vpnv4`).
-- **Route-target filtering:** the filter chains `VPNV4-IN` and `VPNV4-OUT` only accept route targets listed in the extended community list `VPN-RT-OK`. A new route target must be added to that list before a new VRF can exchange routes. The list currently holds `rt:65000:100` (CUST-A) and `rt:65000:200` (CUST-B), once each.
-- **Customer isolation:** each customer has its own RD and RT. A VRF imports only the routes that carry its own route target, so `CUST-A` and `CUST-B` never see each other's prefixes, even though they share the same PE routers, the same OSPF/LDP core and the same iBGP session.
-- **VPN data plane:** traffic between PEs carries two labels, the VPN label (per-VRF allocation) and the LDP transport label to the remote PE loopback.
-- **MPLS L3VPN separates customers but does not encrypt traffic.** IPsec is added as a separate, complementary service for confidentiality and integrity.
----
- 
-## Roadmap
- 
-- [x] Topology and addressing plan
-- [x] OSPF area 0 across the P core (adjacencies Full)
-- [x] MPLS/LDP across the core and the PE1 and PE2 uplinks
-- [x] MP-BGP VPNv4 iBGP session between PE1 and PE2
-- [x] First customer VRF (`CUST-A`): VPNv4 route exchange and bidirectional ping across the MPLS core
-- [x] Customer isolation test with a second VRF (`CUST-B`)
-- [ ] Extend MPLS/LDP and VPNv4 to PE3 and PE4
-  - [x] PE4: OSPF and LDP underlay
-  - [ ] PE3: loopback, OSPF and LDP
-  - [ ] iBGP VPNv4 full mesh between PE1, PE2, PE3 and PE4
-  - [ ] Customer VRFs on PE3 and PE4
-- [ ] PE–CE eBGP and end-to-end site reachability
-- [ ] IPsec IKEv2 site-to-site tunnel
-- [ ] VPLS, QoS and firewall policy
-- [ ] Failure simulations, monitoring and final documentation
----
- 
-## Verification commands
- 
+| **Provider core** | 4 P routers in a full mesh |
+| **Provider edge** | 4 PE routers, one per P router |
+| **Customers** | 2 (CUST-A and CUST-B), 4 sites each |
+| **Underlay** | OSPF area 0, /32 loopbacks, /30 point-to-point links |
+| **Label distribution** | LDP, LSR ID bound to the loopback |
+| **Overlay** | iBGP AS 65000, VPNv4, full mesh between PE1 to PE4 |
+| **Platform** | MikroTik RouterOS 7.23.8 on GNS3 |
+
+## 🗺️ Architecture
+
+```mermaid
+graph TD
+    NAT((NAT)) --- P1
+
+    subgraph Core["Provider core · OSPF + LDP (MPLS)"]
+        P1 --- P2
+        P1 --- P3
+        P1 --- P4
+        P2 --- P3
+        P2 --- P4
+        P3 --- P4
+    end
+
+    P1 --- PE1
+    P2 --- PE2
+    P3 --- PE3
+    P4 --- PE4
+
+    PE1 --- A1["CUST-A<br/>192.168.10.0/24"]
+    PE1 --- B1["CUST-B<br/>192.168.30.0/24"]
+    PE2 --- A2["CUST-A<br/>192.168.20.0/24"]
+    PE2 --- B2["CUST-B<br/>192.168.40.0/24"]
+    PE3 --- A3["CUST-A<br/>192.168.50.0/24"]
+    PE3 --- B3["CUST-B<br/>192.168.70.0/24"]
+    PE4 --- A4["CUST-A<br/>192.168.60.0/24"]
+    PE4 --- B4["CUST-B<br/>192.168.80.0/24"]
 ```
+
+### Addressing plan
+
+| Router | Role | Loopback (/32) | Uplink |
+|--------|------|----------------|--------|
+| P1 | Core | 10.255.0.1 | Full mesh, NAT node attached |
+| P2 | Core | 10.255.0.2 | Full mesh |
+| P3 | Core | 10.255.0.6 | Full mesh |
+| P4 | Core | 10.255.0.10 | Full mesh |
+| PE1 | Edge | 10.255.0.26 | 10.10.10.26/30 to P1 (10.10.10.25) |
+| PE2 | Edge | 10.255.0.34 | 10.10.10.34/30 to P2 (10.10.10.33) |
+| PE3 | Edge | 10.255.0.30 | 10.10.10.30/30 to P3 (10.10.10.29) |
+| PE4 | Edge | 10.255.0.38 | 10.10.10.38/30 to P4 (10.10.10.37) |
+
+### Customer VPNs
+
+| Customer | VRF | RD / RT | PE1 | PE2 | PE3 | PE4 |
+|----------|-----|---------|-----|-----|-----|-----|
+| A | CUST-A | 65000:100 | 192.168.10.0/24 | 192.168.20.0/24 | 192.168.50.0/24 | 192.168.60.0/24 |
+| B | CUST-B | 65000:200 | 192.168.30.0/24 | 192.168.40.0/24 | 192.168.70.0/24 | 192.168.80.0/24 |
+
+## 🔬 How a customer packet crosses the network
+
+When a CUST-A host on PE1's site pings a CUST-A host on PE3's site:
+
+1. **PE1** looks up the destination in the `CUST-A` VRF. The route was learned from PE3 over MP-BGP VPNv4, so PE1 knows the VPN label PE3 expects.
+2. PE1 pushes **two labels**: the VPN label (identifies the customer VRF on PE3) and the LDP transport label (gets the packet to PE3's loopback).
+3. The **P routers** swap only the transport label. They hold no customer routes at all, which is why a traceroute inside the VPN shows the core hops as timeouts.
+4. The last P router removes the transport label, and **PE3** uses the VPN label to deliver the packet inside the `CUST-A` VRF.
+
+This split is what lets an operator scale to thousands of customers without the core ever learning a single customer prefix.
+
+## 🛠️ Build steps
+
+| # | Phase | What was done |
+|---|-------|---------------|
+| 1 | Addressing | /30 links and one /32 loopback per router |
+| 2 | OSPF underlay | Instance `CORE-OSPF`, area `BACKBONE` (0.0.0.0), loopbacks reachable everywhere |
+| 3 | MPLS / LDP | LDP on core links and on the loopback, LSR ID = loopback |
+| 4 | MP-BGP VPNv4 | iBGP AS 65000 on loopbacks, route-target filtering with `VPN-RT-OK`, filter chains `VPNV4-IN` and `VPNV4-OUT` |
+| 5 | VRFs | `CUST-A` and `CUST-B` with their own RD and RT, connected routes exported into BGP VPN |
+| 6 | Isolation test | Second customer added to prove no route leaks between VPNs |
+| 7 | Scale-out | Same design extended to PE3 and PE4, full mesh of 6 iBGP sessions |
+
+### Configuration excerpts
+
+The exact configurations are in [`configurations/`](configurations/). Representative commands:
+
+```routeros
+# MPLS / LDP (PE1)
+/mpls ldp set enabled=yes lsr-id=10.255.0.26 transport-addresses=10.255.0.26
+/mpls ldp interface add interface=ether11
+/mpls ldp interface add interface=loopback
+
+# Customer VRF and its BGP VPN (PE1, CUST-A)
+/ip vrf add name=CUST-A interfaces=br-custA
+/routing bgp vpn add vrf=CUST-A route-distinguisher=65000:100 \
+    import.route-targets=65000:100 export.route-targets=65000:100 \
+    export.redistribute=connected label-allocation-policy=per-vrf
+```
+
+## ✅ Results
+
+### Control plane: iBGP VPNv4 sessions
+
+![BGP sessions](Screenshots/routing-bgp-session.png)
+
+The PE routers hold established iBGP sessions and exchange VPNv4 prefixes.
+
+### Data plane: VRF routing table
+
+![VRF routing table](Screenshots/routing-table.png)
+
+Each VRF holds the routes of all its customer's sites, learned over BGP VPNv4 through the MPLS core, plus the locally connected site.
+
+### Test summary
+
+| Test | Result |
+|------|--------|
+| Loopback to loopback across the core | ✅ Replies |
+| CUST-A site to site (all 4 sites) | ✅ Replies |
+| CUST-B site to site (all 4 sites) | ✅ Replies |
+| CUST-A to CUST-B | ✅ **No route** (isolation confirmed) |
+| CUST-B to CUST-A | ✅ **No route** (isolation confirmed) |
+| Traceroute inside a VRF | ✅ Core hops hidden, as expected with MPLS |
+
+## 🧪 Test it yourself
+
+Run these on a PE router (PE1 in the examples). Each block says what you should see.
+
+### 1. Underlay health: OSPF and LDP
+
+```routeros
 /routing ospf neighbor print
-/ip route print where dst-address~"10.255.0"
+/ip route print where ospf
 /mpls ldp neighbor print
-/mpls ldp interface print
 /mpls forwarding-table print
+```
+
+Expected: OSPF neighbors in `Full`, all /32 loopbacks learned, LDP neighbors operational, label bindings in the forwarding table.
+
+### 2. Control plane: BGP VPNv4
+
+```routeros
 /routing bgp session print
-/routing filter community-ext-list print
-/ip vrf print
 /routing bgp vpn print
+```
+
+Expected: sessions to the other PE routers established with VPNv4 prefixes, and one BGP VPN per VRF (65000:100 and 65000:200).
+
+### 3. Customer routing tables
+
+```routeros
+/ip vrf print
 /ip route print where routing-table=CUST-A
 /ip route print where routing-table=CUST-B
-/ping 192.168.20.1 vrf=CUST-A src-address=192.168.10.1 count=3
-/ping 192.168.40.1 vrf=CUST-B src-address=192.168.30.1 count=3
-/ip ipsec active-peers print
-/ip ipsec installed-sa print
 ```
- 
-Verification outputs and screenshots are stored in `testing/` and `docs/images/`.
- 
----
- 
-## Verified results
- 
-### VPNv4 session and VRF routes (PE1)
- 
-`/routing bgp session print` shows the session to PE2 (10.255.0.34) as Established, with the `vpnv4` address family on both the local and the remote side.
- 
-The VRF table on PE1 holds its own connected LAN and the remote LAN learned over BGP-MPLS-VPN (flag `y`, iBGP distance 200, next hop = PE2 loopback):
- 
-```
-[admin@PE1] > /ip route print where routing-table=CUST-A
-Flags: D - DYNAMIC; A - ACTIVE; c - CONNECT, y - BGP-MPLS-VPN
-    DST-ADDRESS      GATEWAY          ROUTING-TABLE  DISTANCE
-DAc 192.168.10.0/24  br-custA@CUST-A  CUST-A                0
-DAy 192.168.20.0/24  10.255.0.34      CUST-A              200
-```
- 
-### End-to-end connectivity through the MPLS core
- 
-```
-[admin@PE1] > /ping 192.168.20.1 vrf=CUST-A src-address=192.168.10.1 count=3
-  SEQ HOST          SIZE TTL TIME
-    0 192.168.20.1    56  63 7ms471us
-    1 192.168.20.1    56  63 7ms99us
-    2 192.168.20.1    56  63 7ms721us
-    sent=3 received=3 packet-loss=0% min-rtt=7ms99us avg-rtt=7ms430us max-rtt=7ms721us
-```
- 
-The reverse test from PE2 (`192.168.20.1` to `192.168.10.1` inside `CUST-A`) also succeeds, 3 of 3 replies.
- 
-### Customer isolation (`CUST-A` and `CUST-B`)
- 
-Both VRFs are configured on PE2 with their own RD and RT, and both are exported into the same iBGP session:
- 
-```
-[admin@PE2] > /routing bgp vpn print
-Flags: X - DISABLED, I - INACTIVE 
- 0   name="bgp-mpls-vpn-1" instance=default route-distinguisher="65000:100" 
-     vrf=CUST-A label-allocation-policy=per-vrf 
-     import.route-targets=65000:100 
-     export.route-targets=65000:100 .redistribute=connected 
 
- 1   name="bgp-mpls-vpn-2" instance=default route-distinguisher="65000:200" 
-     vrf=CUST-B label-allocation-policy=per-vrf 
-     import.route-targets=65000:200 
-     export.route-targets=65000:200 .redistribute=connected 
+Expected: each table contains only its own customer's prefixes.
+
+### 4. Core connectivity (loopback to loopback)
+
+```routeros
+/ping 10.255.0.34 src-address=10.255.0.26 count=4
+/ping 10.255.0.30 src-address=10.255.0.26 count=4
+/ping 10.255.0.38 src-address=10.255.0.26 count=4
 ```
- 
-Results of the isolation tests:
- 
-- Inside `CUST-B`, the two sites reach each other across the MPLS core (`192.168.30.1` and `192.168.40.1`).
-- Between the two customers, pings fail with `no route` in both directions (a `CUST-B` source towards `CUST-A` addresses, and a `CUST-A` source towards `CUST-B` addresses).
-- Each VRF table holds only its own customer's prefixes.
- 
-Isolation test run from PE1:
- 
+
+### 5. End-to-end connectivity inside each VPN
+
+```routeros
+# CUST-A
+/ping 192.168.20.1 routing-table=CUST-A src-address=192.168.10.1 count=4
+/ping 192.168.50.1 routing-table=CUST-A src-address=192.168.10.1 count=4
+/ping 192.168.60.1 routing-table=CUST-A src-address=192.168.10.1 count=4
+
+# CUST-B
+/ping 192.168.40.1 routing-table=CUST-B src-address=192.168.30.1 count=4
+/ping 192.168.70.1 routing-table=CUST-B src-address=192.168.30.1 count=4
+/ping 192.168.80.1 routing-table=CUST-B src-address=192.168.30.1 count=4
 ```
-/ping 192.168.20.1 vrf=CUST-B src-address=192.168.30.1 count=3    # CUST-B towards CUST-A: must fail
-/ping 192.168.40.1 vrf=CUST-A src-address=192.168.10.1 count=3    # CUST-A towards CUST-B: must fail
+
+Expected: replies on every command.
+
+### 6. Customer isolation
+
+```routeros
+/ping 192.168.30.1 routing-table=CUST-A src-address=192.168.10.1 count=4
+/ping 192.168.10.1 routing-table=CUST-B src-address=192.168.30.1 count=4
 ```
- 
-### PE4 in the underlay
- 
-- OSPF: PE4 forms a Full adjacency with P4 and learns the loopbacks of the core routers.
-- LDP: PE4 runs a session with P4, sourced from its loopback (10.255.0.38).
-- Loopback-to-loopback pings between PE4 and the other PE routers succeed, for example `/ping 10.255.0.26 src-address=10.255.0.38 count=3`.
- 
----
- 
-## Troubleshooting log
- 
-| Symptom | Cause | Fix |
-|---|---|---|
-| `failure: one active instance per VRF allowed` when adding LDP | An LDP instance already existed in the main VRF | Edited it with `/mpls ldp set [find] lsr-id=... transport-addresses=...` instead of adding a second one |
-| Ping between loopbacks failed (PE1 to the P2 loopback and back) while pings without a source address worked | Two faults on PE1: the loopback address had a wrong NETWORK value (10.255.0.24 instead of 10.255.0.26), and the `loopback` interface was not in `/mpls ldp interface`. PE1 advertised no label for its own /32, so P1 had no forwarding entry for the labelled packets sent by P2 | Added `loopback` to `/mpls ldp interface` and re-created the address so the connected route is 10.255.0.26/32. Found by disabling LDP on one link (the plain IP ping then worked) and comparing `/mpls forwarding-table` on P1 and P2 |
-| iBGP session Established but no VPN routes could be exchanged | The PE1 connection had no `afi=vpnv4`; `/routing bgp session print` showed `ip` as its local address family | `/routing bgp connection set [find name="PE1-to-PE2"] afi=vpnv4` |
-| `bad parameter redistribute` on `/routing bgp vpn add` | In RouterOS v7.23.8 the parameter is named differently in this menu | Used `export.redistribute=connected` |
-| `input does not match any value of vrf` on `/routing bgp vpn add` | The VRF did not exist yet on that router | Created the VRF with `/ip vrf add` first, then added the BGP VPN entry |
-| `CUST-B` routes never reached PE2: its `CUST-B` table held only the connected LAN | The extended community list `VPN-RT-OK` contained `rt:65000:100` three times and never `rt:65000:200`, so the VPNv4 filters rejected the CUST-B route target | Fixed the list so it holds exactly `rt:65000:100` and `rt:65000:200`, and checked it with `/routing filter community-ext-list print` |
-| Isolation ping returned `could not...` instead of `no route` | The `src-address` belonged to the remote PE, so RouterOS refused a source that is not local before any route lookup. The test proved nothing | Run each test from the router that owns the source address. The expected result of an isolation test is `no route` |
-| PE4 had no OSPF neighbor (it elected itself DR on its uplink) and no LDP neighbor | P4 had neither an OSPF interface template nor an LDP interface for the PE4 link (10.10.10.36/30, `ether15`), so the two routers never exchanged hellos | Added `networks=10.10.10.36/30` to the OSPF templates of P4 and `ether15` to its `/mpls ldp interface` list |
-| PE4 loopback unreachable from P4: LDP neighbor stuck in `DT` (throttled) and loopback pings timed out | Applying the OSPF commands twice created a duplicate instance, area and templates on PE4. Removing the duplicate area left the loopback template pointing at a deleted area (flagged `I`, `ospf area not active`), so 10.255.0.38/32 was never advertised, P4 had no route to it, and the LDP session, which runs between loopbacks, could not come up | Re-attached the template with `/routing ospf interface-template set [find networks=10.255.0.38/32] area=BACKBONE`. All pings then succeeded. Lesson: run `print` before `add` to avoid duplicates |
- 
----
- 
-## Repository structure
- 
+
+Expected: **no route** in both directions. Same routers, separate networks.
+
+### 7. Label-switched path
+
+```routeros
+/tool traceroute 192.168.50.1 routing-table=CUST-A src-address=192.168.10.1
+```
+
+Expected: the core hops time out and the destination answers. The P routers switch labels and never look at the customer IP header.
+
+### 8. Resilience (optional, not part of the recorded results)
+
+Start a continuous ping on PE1, then disable one core link on a P router and watch the traffic reconverge over another path:
+
+```routeros
+# On PE1
+/ping 192.168.50.1 routing-table=CUST-A src-address=192.168.10.1
+
+# On a P router (replace with a real core interface)
+/interface disable <core-interface>
+/interface enable <core-interface>
+```
+
+## 🧯 Problems solved along the way
+
+| Symptom | Root cause | Fix |
+|---------|-----------|-----|
+| iBGP session established but "no route" in the VRF | One side used `afi=ip` instead of `afi=vpnv4` | Set `afi=vpnv4` on both ends of the session |
+| Normal ping works, loopback to loopback fails | The loopback interface was missing from `/mpls ldp interface` | Add it and recreate the loopback address |
+| LDP neighbor stuck in a throttled state on a PE | The P-side interface and OSPF template for the PE link were missing | Add the interface to LDP and the /30 to OSPF on the P router |
+| Duplicated routes in a VRF table | Duplicate entries under `/routing bgp vpn` | Keep one entry per VRF |
+
+The method each time: check OSPF, then LDP, then BGP, then the VRF, one layer at a time.
+
+## 💼 Skills demonstrated
+
+| Area | Evidence in this repo |
+|------|-----------------------|
+| **Routing** | OSPF design, iBGP, address families, route filtering |
+| **MPLS** | LDP, label switching, L3VPN architecture |
+| **Multi-tenancy** | VRFs, RD/RT design, customer isolation |
+| **Troubleshooting** | Layer-by-layer diagnosis, documented root causes |
+| **Documentation** | Addressing plan, test procedure, reproducible exports |
+| **Version control** | Structured Git repository with per-router configurations |
+
+## 🔁 Reproduce the lab
+
+1. Build the topology shown above in GNS3 with MikroTik RouterOS v7 routers.
+2. Upload each router's file from `configurations/` to the matching router.
+3. Run `/import file-name=<router>-full.rsc` on each one. Interface names must match the topology.
+4. Follow the **Test it yourself** section to validate.
+
+## 📁 Repository structure
+
 ```
 .
 ├── README.md
-├── docs/
-│   └── images/            # topology and verification screenshots
-├── configurations/        # sanitized RouterOS scripts, one folder per router (P1–P4, PE1–PE4, CE-*), e.g. PE1/PE1-cust-b.rsc, PE4/PE4-underlay.rsc
-├── services/              # ospf, mpls-ldp, mp-bgp, vrf, ipsec, vpls, qos
-├── security/              # firewall policy and security tests
-└── testing/               # connectivity tests, failure simulations
+├── Screenshots/
+│   ├── lab-topology.png
+│   ├── routing-bgp-session.png
+│   └── routing-table.png
+└── configurations/
+    ├── P1/P1-full.rsc
+    ├── P2/P2-full.rsc
+    ├── P3/P3-full.rsc
+    ├── P4/P4-full.rsc
+    ├── PE1/PE1-full.rsc
+    ├── PE2/PE2-full.rsc
+    ├── PE3/PE3-full.rsc
+    └── PE4/PE4-full.rsc
 ```
- 
----
- 
-## Security
- 
-All configurations are sanitized. No passwords, pre-shared keys, private keys or certificates are published in this repository.
- 
----
- 
-## Author
- 
-**NDATO Jeanluck** · Network and Security
-[LinkedIn](www.linkedin.com/in/jeanluck-ndato) · [Portfolio](https://jeanlucndato.github.io/cyberinsights/)
- 
-## License
- 
-MIT
+
+Exports were made with `/export hide-sensitive` on RouterOS 7.23.8.
+
+
+## 👤 Author
+
+**Ndato Jean-Luc**, networking and cybersecurity
+
+- LinkedIn: www.linkedin.com/in/jeanluck-ndato
+- GitHub: (https://github.com/jeanlucndato)
+
+If this lab is useful to you, a star on the repository is always appreciated.
